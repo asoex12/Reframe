@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Majong Studio <dev@majong.invalid>
+Date: Sun, 29 Nov 2026 23:41:00 -0300
+Subject: [PATCH] Use bounded poll wait in the PPSSPP Ad Hoc server on xsdk
+
+The xsdk poll() call accepts at most 64 descriptors per invocation. The
+built-in Ad Hoc server only uses this wait to sleep between its existing
+non-blocking receive scans. Watch the listening socket and up to 63 client
+sockets; all clients are still scanned on each loop, and unlisted clients
+are checked on the existing 50 ms cadence. Non-xsdk targets keep select().
+
+Define PPSSPP_XBOX360 for the Xbox 360 build target before applying this
+patch.
+---
+ Core/HLE/proAdhocServer.cpp | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/Core/HLE/proAdhocServer.cpp b/Core/HLE/proAdhocServer.cpp
+index 0000000..0000000 100644
+@@ -24,6 +24,9 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <random>
++#if defined(PPSSPP_XBOX360)
++#include <poll.h>
++#endif
+ #include <signal.h>
+ 
+ 
+@@ -1959,6 +1962,21 @@
+ 		// Wait until a login or a message comes in, rather than polling: with nothing to do the server
+ 		// sleeps, and a message is handled as soon as it arrives. Woken at least every 50 ms anyway, to
+ 		// notice adhocServerRunning going false.
++#if defined(PPSSPP_XBOX360)
++		// xsdk poll() accepts at most 64 sockets. The server scans every client on each loop; clients
++		// outside this wait set are therefore checked on the existing 50 ms timeout cadence.
++		struct pollfd waitfds[64] = {};
++		nfds_t waitCount = 0;
++		waitfds[waitCount].fd = server;
++		waitfds[waitCount].events = POLLIN;
++		++waitCount;
++		for (SceNetAdhocctlUserNode *u = _db_user; u != NULL && waitCount < 64; u = u->next) {
++			waitfds[waitCount].fd = u->stream;
++			waitfds[waitCount].events = POLLIN;
++			++waitCount;
++		}
++		poll(waitfds, waitCount, 50);
++#else
+ 		fd_set readfds;
+ 		FD_ZERO(&readfds);
+ 		int maxfd = server;
+@@ -1976,3 +1994,4 @@
+ 		tv.tv_sec = 0;
+ 		tv.tv_usec = 50000;
+ 		select(maxfd + 1, &readfds, nullptr, nullptr, &tv);
++#endif
+-- 
+2.47.1

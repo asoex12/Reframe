@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Majong Studio <dev@majong.invalid>
+Date: Sun, 29 Nov 2026 23:30:00 -0300
+Subject: [PATCH] Use poll for PPSSPP nonblocking connect on xsdk
+
+The xsdk socket implementation supports poll() for descriptors beyond
+FD_SETSIZE. Resolve.cpp currently rejects those descriptors and waits with
+select(). Keep the original implementation on all other platforms. For
+Xbox 360, wait only after EINPROGRESS, then use poll() and SO_ERROR as in
+the xsdk network tests (failed connects report SO_ERROR=EIO).
+
+Define PPSSPP_XBOX360 for the Xbox 360 build target before applying this
+patch.
+---
+ Common/Net/Resolve.cpp | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/Common/Net/Resolve.cpp b/Common/Net/Resolve.cpp
+index 0000000..0000000 100644
+@@ -15,6 +15,9 @@
+ 
+ #include "Common/Data/Encoding/Utf8.h"
+ #include "Common/Net/SocketCompat.h"
++#if defined(PPSSPP_XBOX360)
++#include <poll.h>
++#endif
+ #include "Common/Net/Resolve.h"
+ 
+ 
+@@ -113,10 +116,12 @@
+ 		ioctlsocket((SOCKET)sockfd, FIONBIO, &mode);
+ #else
+ 		// On non-Windows, check if fd is too large for select()
++#if !defined(PPSSPP_XBOX360)
+ 		if (sockfd >= FD_SETSIZE) {
+ 			close(sockfd);
+ 			continue;
+ 		}
++#endif
+ 		int flags = fcntl(sockfd, F_GETFL, 0);
+ 		if (flags == -1) flags = 0;
+ 		fcntl(sockfd, F_SETFL, flags | O_NONBLOCK);
+@@ -149,6 +154,21 @@
+ 			}
+ 		}
+ #endif
++#if defined(PPSSPP_XBOX360)
++		if (!ok && conn != 0 && errno == EINPROGRESS) {
++			struct pollfd waitfd = {};
++			waitfd.fd = sockfd;
++			waitfd.events = POLLOUT;
++			const int polled = poll(&waitfd, 1, timeout_ms);
++			if (polled > 0 && (waitfd.revents & (POLLOUT | POLLERR | POLLHUP | POLLNVAL))) {
++				int sock_err = 0;
++				socklen_t len = sizeof(sock_err);
++				const int ret = getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &sock_err, &len);
++				if (ret == 0 && sock_err == 0 && (waitfd.revents & POLLOUT))
++					ok = true;
++			}
++		}
++#else
+ 		if (!ok) {
+ 			// wait for writable with timeout
+ 			fd_set writefds;
+@@ -197,6 +217,7 @@
+ 			}
+ 			// else timeout or error -> try next addr
+ 		}
++#endif
+ 
+ 		// close socket
+ #ifdef _WIN32
+-- 
+2.47.1

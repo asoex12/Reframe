@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Majong Studio <dev@majong.invalid>
+Date: Sun, 29 Nov 2026 23:40:00 -0300
+Subject: [PATCH] Use poll for PPSSPP Ad Hoc socket readiness on xsdk
+
+The xsdk socket layer supports descriptors beyond FD_SETSIZE through
+poll(). Keep the existing select() implementation for every other target.
+
+Define PPSSPP_XBOX360 for the Xbox 360 build target before applying this
+patch. The timeout is rounded up from microseconds to milliseconds so a
+non-zero sub-millisecond wait is not accidentally converted to a busy poll.
+---
+ Core/HLE/proAdhoc.cpp | 18 +++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/Core/HLE/proAdhoc.cpp b/Core/HLE/proAdhoc.cpp
+index 0000000..0000000 100644
+@@ -24,6 +24,9 @@
+ #include <condition_variable>
+ #include <mutex>
+ #include <cstring>
++#if defined(PPSSPP_XBOX360)
++#include <poll.h>
++#endif
+ 
+ #include "Common/Net/SocketCompat.h"
+ 
+@@ -333,13 +336,26 @@
+ 			*errorcode = EBADF;
+ 		return SOCKET_ERROR;
+ 	}
+-#if !defined(_WIN32)
++#if !defined(_WIN32) && !defined(PPSSPP_XBOX360)
+ 	if (fd >= FD_SETSIZE) {
+ 		if (errorcode != nullptr)
+ 			*errorcode = EBADF;
+ 		return SOCKET_ERROR;
+ 	}
+ #endif
++#if defined(PPSSPP_XBOX360)
++	struct pollfd waitfd = {};
++	waitfd.fd = fd;
++	if (readfd)
++		waitfd.events |= POLLIN;
++	if (writefd)
++		waitfd.events |= POLLOUT;
++	const int timeoutMS = timeoutUS <= 0 ? 0 : timeoutUS / 1000 + (timeoutUS % 1000 != 0 ? 1 : 0);
++	int ret = poll(&waitfd, 1, timeoutMS);
++	if (errorcode != nullptr)
++		*errorcode = (ret < 0 ? socket_errno : 0);
++	return ret;
++#else
+ 	FD_ZERO(&readfds);
+ 	writefds = readfds;
+ 	if (readfd) {
+@@ -356,4 +372,5 @@
+ 		*errorcode = (ret < 0 ? socket_errno : 0);
+ 
+ 	return ret;
++#endif
+ }
+-- 
+2.47.1

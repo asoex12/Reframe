@@ -1,0 +1,147 @@
+name: Build Xbox 360 diagnostic XEX
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/build.yml"
+      - "src/**"
+      - "include/**"
+      - "xsdk/**"
+      - "CMakeLists.txt"
+      - "scripts/**"
+
+permissions:
+  contents: read
+
+jobs:
+  build-netprobe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out Majong PPSSPP 360
+        uses: actions/checkout@v4
+
+      - name: Show runner disk before cleanup
+        shell: bash
+        run: |
+          set -euxo pipefail
+          df -h
+          df -Pk "$GITHUB_WORKSPACE"
+
+      - name: Reclaim only known non-build runner payloads
+        shell: bash
+        run: |
+          set -euxo pipefail
+          # Optional preinstalled payloads not used by the xSDK build.
+          for path in \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+          do
+            if [ -d "$path" ]; then
+              sudo rm -rf -- "$path"
+            fi
+          done
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          if command -v docker >/dev/null 2>&1; then
+            sudo docker system prune --all --force || true
+          fi
+          echo "Disk after cleanup:"
+          df -h
+          df -Pk "$GITHUB_WORKSPACE"
+
+      - name: Install xSDK build dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            build-essential bison flex texinfo \
+            libgmp-dev libmpfr-dev libmpc-dev \
+            curl xz-utils patch python3 cmake ninja-build git
+          sudo apt-get clean
+          df -h
+
+      - name: Check available disk for xSDK toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          available_kb="$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')"
+          available_gib="$(awk -v kb="$available_kb" 'BEGIN {printf "%.2f", kb/1024/1024}')"
+          echo "Available disk: ${available_gib} GiB"
+          # xSDK documents about 10 GB free for the toolchain build.
+          if [ "$available_kb" -lt $((9 * 1024 * 1024)) ]; then
+            echo "::error::Less than 9 GiB is free after cleanup; refusing a likely out-of-disk build."
+            exit 1
+          fi
+
+      - name: Clone xSDK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 https://github.com/xenosworks/xsdk.git "$RUNNER_TEMP/xsdk"
+          git -C "$RUNNER_TEMP/xsdk" rev-parse HEAD | tee "$RUNNER_TEMP/xsdk-commit.txt"
+
+      - name: Build PowerPC xSDK toolchain
+        shell: bash
+        env:
+          PREFIX: ${{ runner.temp }}/xsdk-gcc
+          WORK: ${{ runner.temp }}/xsdk-gcc-work
+          JOBS: "2"
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/xsdk"
+          tools/toolchain/build.sh
+          "$PREFIX/bin/powerpc-xsdk-elf-gcc" --version
+          df -h
+
+      - name: Build xSDK runtime library
+        shell: bash
+        env:
+          PREFIX: ${{ runner.temp }}/xsdk-gcc
+        run: |
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/xsdk"
+          make -j2 build/libxsdk.a TOOLCHAIN="$PREFIX/bin/powerpc-xsdk-elf-"
+          test -s build/libxsdk.a
+          # The compiler work tree is no longer needed after GCC/newlib finished.
+          rm -rf "$RUNNER_TEMP/xsdk-gcc-work"
+          df -h
+
+      - name: Configure Majong Xbox target
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cmake -S xsdk/netprobe -B build-xbox -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$RUNNER_TEMP/xsdk/cmake/xsdk.cmake" \
+            -DXSDK_TOOLCHAIN="$RUNNER_TEMP/xsdk-gcc" \
+            -DCMAKE_BUILD_TYPE=Release
+
+      - name: Compile and package XEX
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cmake --build build-xbox --parallel 2
+          test -s build-xbox/mj360_netprobe.xex
+          file build-xbox/mj360_netprobe.xex
+          sha256sum build-xbox/mj360_netprobe.xex | tee build-xbox/mj360_netprobe.xex.sha256
+          cp "$RUNNER_TEMP/xsdk-commit.txt" build-xbox/xsdk-commit.txt
+          cp "$RUNNER_TEMP/xsdk-commit.txt" build-xbox/xsdk-commit.txt
+          echo "xSDK commit: $(cat "$RUNNER_TEMP/xsdk-commit.txt")"
+          df -h
+
+      - name: Upload Xbox 360 diagnostic
+        uses: actions/upload-artifact@v4
+        with:
+          name: majong-ppsspp360-netprobe-xex
+          path: |
+            build-xbox/mj360_netprobe.xex
+            build-xbox/mj360_netprobe.xex.sha256
+            build-xbox/xsdk-commit.txt
+          if-no-files-found: error
+          retention-days: 14
